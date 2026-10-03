@@ -1,0 +1,123 @@
+"""Titanic: data cleaning + Decision Tree, 3-step training loop with LOSS curves.
+Run:  python titanic_tree.py            (expects titanic.csv next to it)
+Needs: pip install pandas numpy scikit-learn matplotlib
+
+A decision tree has no gradient descent, so a "step" here = one more tree level.
+The loop trains depth 1, 2, 3 and records log-loss + accuracy on train and on
+5-fold cross-validation at every step.
+Only 5 features are used: Title_Mr, Pclass, FamilySize, Title_Rare, HasCabin.
+"""
+import sys
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from sklearn.model_selection import train_test_split, StratifiedKFold, cross_validate
+from sklearn.tree import DecisionTreeClassifier, export_text, plot_tree
+from sklearn.metrics import (accuracy_score, log_loss, classification_report,
+                             confusion_matrix)
+
+CSV = sys.argv[1] if len(sys.argv) > 1 else "titanic.csv"
+SEED = 42
+STEPS = 3
+LEAF = 10  # min_samples_leaf: keeps leaf probabilities away from 0/1 so log-loss stays meaningful
+FEATURES = ["Title_Mr", "Pclass", "FamilySize", "Title_Rare", "HasCabin"]
+
+# ------------------------------------------------------------------ 1. CLEAN
+df = pd.read_csv("/content/titanic.csv")
+print(f"Raw shape: {df.shape}")
+print("Missing values:\n", df.isna().sum()[df.isna().sum() > 0], "\n")
+
+df = df.drop_duplicates(subset=[c for c in df.columns if c != "PassengerId"])
+
+# Title from Name (Mr, Mrs, Miss, Master, Rare)
+title = df["Name"].str.extract(r",\s*([^\.]+)\.", expand=False).str.strip()
+title = title.replace({"Mlle": "Miss", "Ms": "Miss", "Mme": "Mrs"})
+title = title.where(title.isin(["Mr", "Mrs", "Miss", "Master"]), "Rare")
+df["Title_Mr"] = (title == "Mr").astype(int)
+df["Title_Rare"] = (title == "Rare").astype(int)
+
+# Cabin is ~77% empty -> keep only "has a cabin" flag
+df["HasCabin"] = df["Cabin"].notna().astype(int)
+
+# Family size = siblings/spouses + parents/children + the passenger
+df["FamilySize"] = df["SibSp"] + df["Parch"] + 1
+
+# Keep only the target + the 5 chosen features, everything else is dropped
+df = df[["Survived"] + FEATURES]
+assert df.isna().sum().sum() == 0, "NaNs left after cleaning"
+df.to_csv("titanic_clean.csv", index=False)
+print(f"Clean shape: {df.shape}  -> saved titanic_clean.csv")
+print("Training features:", FEATURES, "\n")
+
+# ------------------------------------------------------------------ 2. SPLIT
+X, y = df[FEATURES], df["Survived"]
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, stratify=y, random_state=SEED
+)
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
+
+# ------------------------------------------------------------------ 3. TRAINING LOOP (3 steps)
+print("step(depth) | train_loss | val_loss | train_acc | val_acc")
+steps = list(range(1, STEPS + 1))
+H = {"tr_loss": [], "val_loss": [], "tr_acc": [], "val_acc": []}
+for step in steps:
+    m = DecisionTreeClassifier(max_depth=step, min_samples_leaf=LEAF, random_state=SEED)
+    m.fit(X_train, y_train)
+    tr_loss = log_loss(y_train, m.predict_proba(X_train), labels=[0, 1])
+    tr_acc = m.score(X_train, y_train)
+    r = cross_validate(m, X_train, y_train, cv=cv,
+                       scoring=("neg_log_loss", "accuracy"))
+    H["tr_loss"].append(tr_loss)
+    H["val_loss"].append(-r["test_neg_log_loss"].mean())
+    H["tr_acc"].append(tr_acc)
+    H["val_acc"].append(r["test_accuracy"].mean())
+    print(f"{step:11d} | {tr_loss:10.4f} | {H['val_loss'][-1]:8.4f} | "
+          f"{tr_acc:9.4f} | {H['val_acc'][-1]:.4f}")
+
+best_step = steps[int(np.argmin(H["val_loss"]))]  # lowest validation loss
+print(f"\nBest step (depth, lowest validation loss): {best_step}\n")
+
+# ------------------------------------------------------------------ 4. FINAL MODEL
+model = DecisionTreeClassifier(max_depth=best_step, min_samples_leaf=LEAF,
+                               random_state=SEED)
+model.fit(X_train, y_train)
+proba = model.predict_proba(X_test)
+pred = model.predict(X_test)
+
+print(f"Test loss    : {log_loss(y_test, proba):.4f}")
+print(f"Test accuracy: {accuracy_score(y_test, pred):.4f}")
+print(classification_report(y_test, pred, target_names=["Died", "Survived"]))
+print("Confusion matrix:\n", confusion_matrix(y_test, pred), "\n")
+
+imp = pd.Series(model.feature_importances_, index=FEATURES).sort_values(ascending=False)
+print("Feature importance:\n", imp.round(3), "\n")
+print(export_text(model, feature_names=FEATURES))
+
+# ------------------------------------------------------------------ 5. PLOTS
+fig, ax = plt.subplots(1, 3, figsize=(17, 4.5))
+
+ax[0].plot(steps, H["tr_loss"], "o-", label="train loss")
+ax[0].plot(steps, H["val_loss"], "o-", label="validation loss (CV)")
+ax[0].axvline(best_step, ls="--", c="gray")
+ax[0].set(xlabel="step (tree depth)", ylabel="log-loss", title="Training curve - LOSS",
+          xticks=steps)
+ax[0].legend()
+
+ax[1].plot(steps, H["tr_acc"], "o-", label="train acc")
+ax[1].plot(steps, H["val_acc"], "o-", label="validation acc (CV)")
+ax[1].axvline(best_step, ls="--", c="gray")
+ax[1].set(xlabel="step (tree depth)", ylabel="accuracy", title="Training curve - ACCURACY",
+          xticks=steps)
+ax[1].legend()
+
+imp[::-1].plot.barh(ax=ax[2], title="Feature importance")
+plt.tight_layout()
+plt.savefig("training_curves.png", dpi=150)
+
+plt.figure(figsize=(18, 8))
+plot_tree(model, feature_names=FEATURES, class_names=["Died", "Survived"],
+          filled=True, rounded=True, fontsize=9)
+plt.savefig("tree.png", dpi=150, bbox_inches="tight")
+print("Saved: titanic_clean.csv, training_curves.png, tree.png")
